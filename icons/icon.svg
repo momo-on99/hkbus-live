@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="512" height="512">
+  <rect width="108" height="108" fill="#0F4C81"/>
+  <path d="M0,0 L108,0 L108,54 L0,76 Z" fill="#1660A0"/>
+  <!-- Bus body -->
+  <path fill="#FFFFFF" d="M34,26 C34,22.5 37,20 41,20 L67,20 C71,20 74,22.5 74,26 L74,73 C74,75.2 72.2,77 70,77 L68,77 L68,82 C68,83.6 66.6,85 65,85 L62,85 C60.4,85 59,83.6 59,82 L59,77 L49,77 L49,82 C49,83.6 47.6,85 46,85 L43,85 C41.4,85 40,83.6 40,82 L40,77 L38,77 C35.8,77 34,75.2 34,73 Z"/>
+  <!-- Upper deck windshield -->
+  <path fill="#0F4C81" d="M39,28 L69,28 L69,43 L39,43 Z"/>
+  <!-- Lower deck windshield -->
+  <path fill="#0F4C81" d="M39,47 L69,47 L69,60 L39,60 Z"/>
+  <!-- Route band accent -->
+  <path fill="#FFD100" d="M43,22.5 L65,22.5 L65,25.5 L43,25.5 Z"/>
+  <!-- Headlights -->
+  <circle cx="42" cy="65" r="3" fill="#FFD100"/>
+  <circle cx="66" cy="65" r="3" fill="#FFD100"/>
+</svg>
