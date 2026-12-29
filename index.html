@@ -10,7 +10,7 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="香港巴士到站">
-  <meta name="theme-color" content="#0F4C81" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#F5F7FB" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0A0E14" media="(prefers-color-scheme: dark)">
   <meta name="format-detection" content="telephone=no">
 
@@ -30,7 +30,6 @@
           <div id="home-sub" class="topbar-sub">--:--</div>
         </div>
         <div class="topbar-actions">
-          <button id="home-lang-btn" class="lang-chip" type="button">繁 / EN</button>
           <button id="home-refresh-btn" class="icon-btn" type="button" aria-label="Refresh">
             <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
           </button>
@@ -50,7 +49,6 @@
           <div id="search-title" class="topbar-title">搜尋全港路線</div>
         </div>
         <div class="topbar-actions">
-          <button id="search-lang-btn" class="lang-chip" type="button">繁 / EN</button>
           <button id="search-sync-btn" class="icon-btn" type="button" aria-label="Sync">
             <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
           </button>
@@ -59,7 +57,7 @@
       <div class="controls-bar">
         <div class="search-box">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-          <input id="search-input" class="search-input" type="search" autocomplete="off" autocorrect="off" autocapitalize="characters" placeholder="輸入路線號（如 8P、A25、1M）或目的地...">
+          <input id="search-input" class="search-input" type="search" autocomplete="off" autocorrect="off" autocapitalize="characters" placeholder="搜尋路線號或目的地（如 8P、A25）">
           <button id="search-clear-btn" class="search-clear hidden" type="button" aria-label="Clear">×</button>
         </div>
         <div id="search-chips" class="chip-row"></div>
@@ -75,7 +73,6 @@
           <div id="nearby-title" class="topbar-title">附近車站</div>
         </div>
         <div class="topbar-actions">
-          <button id="nearby-lang-btn" class="lang-chip" type="button">繁 / EN</button>
           <button id="nearby-map-btn" class="icon-btn" type="button" aria-label="Toggle map">
             <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"/><line x1="8" y1="2" x2="8" y2="18"/><line x1="16" y1="6" x2="16" y2="22"/></svg>
           </button>
@@ -94,6 +91,17 @@
       <div id="nearby-map-sheet" class="nearby-map-sheet hidden"></div>
     </section>
 
+    <!-- SETTINGS VIEW -->
+    <section id="view-settings" class="view hidden">
+      <header class="topbar">
+        <div class="topbar-title-wrap">
+          <div id="settings-title" class="topbar-title">設定</div>
+        </div>
+      </header>
+      <div id="settings-progress" class="progress-bar"></div>
+      <div id="settings-content" class="scroll-content"></div>
+    </section>
+
     <!-- BOTTOM TAB BAR -->
     <nav class="tabbar" aria-label="Main navigation">
       <button class="tab-btn active" data-tab="home" type="button">
@@ -107,6 +115,10 @@
       <button class="tab-btn" data-tab="nearby" type="button">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10c0 6-8 12-8 12S4 16 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>
         <span data-label="tab-nearby">附近</span>
+      </button>
+      <button class="tab-btn" data-tab="settings" type="button">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span data-label="tab-settings">設定</span>
       </button>
     </nav>
 
@@ -138,6 +150,8 @@
         </div>
       </header>
       <div id="detail-progress" class="progress-bar"></div>
+      <div id="detail-quickbar" class="detail-quickbar hidden"></div>
+      <div id="detail-notice-banner" class="detail-notice-banner-wrap hidden"></div>
       <div id="detail-list-wrap" class="detail-scroll"></div>
       <div id="detail-map-wrap" class="map-wrap hidden"></div>
     </section>
@@ -145,6 +159,11 @@
     <!-- STOP DETAIL BOTTOM SHEET -->
     <div id="stop-sheet-backdrop" class="sheet-backdrop hidden">
       <div id="stop-sheet-panel" class="sheet-panel"></div>
+    </div>
+
+    <!-- TIMETABLE / ROUTE NOTICES MODAL SHEET -->
+    <div id="modal-sheet-backdrop" class="sheet-backdrop hidden">
+      <div id="modal-sheet-panel" class="sheet-panel"></div>
     </div>
 
     <!-- TOAST -->

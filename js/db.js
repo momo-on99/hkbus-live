@@ -1,11 +1,14 @@
-// HK Bus Live — IndexedDB storage & Repository (full parity with Android v1.3.2)
+// HK Bus Live — IndexedDB storage & Repository (full parity with Android v1.4.3)
 
 import * as api from './api.js';
 import {
   alignSegmentsToStops,
   compareRouteNumber,
+  deduplicateNearbyRoutes,
   defaultPinnedCards,
   filterEtaRowsBySeq,
+  filterNoticesForRoute,
+  groupNearbyStops,
   haversineMeters,
   isScheduledBus,
   niceCase,
@@ -14,10 +17,13 @@ import {
 } from './utils.js';
 
 const DB_NAME = 'hkbus_ios_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
+const CATALOG_SCHEMA_VERSION = 2;
 const CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
 const GTFS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const POLYLINE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const TD_NOTICES_TTL_MS = 15 * 60 * 1000;
+const OPERATOR_NOTICES_TTL_MS = 5 * 60 * 1000;
 
 export const Prefs = {
   getLanguage() {
@@ -26,6 +32,14 @@ export const Prefs = {
   },
   setLanguage(lang) {
     localStorage.setItem('hkbus_lang', lang);
+  },
+  getThemePalette() {
+    const v = localStorage.getItem('hkbus_theme_palette');
+    if (v === 'COFFEE' || v === 'OCEAN_BLUE') return v;
+    return 'DEFAULT';
+  },
+  setThemePalette(palette) {
+    localStorage.setItem('hkbus_theme_palette', palette);
   },
   getMapStyle() {
     const v = localStorage.getItem('hkbus_map_style');
@@ -76,6 +90,19 @@ function openDb() {
       if (!db.objectStoreNames.contains('pinned_cards')) {
         db.createObjectStore('pinned_cards', { keyPath: 'id', autoIncrement: true });
       }
+      // v2 stores (preserving existing pinned_cards)
+      if (!db.objectStoreNames.contains('route_timetables')) {
+        db.createObjectStore('route_timetables', { keyPath: 'key' });
+      }
+      if (!db.objectStoreNames.contains('route_fares')) {
+        db.createObjectStore('route_fares', { keyPath: 'key' });
+      }
+      if (!db.objectStoreNames.contains('joint_routes')) {
+        db.createObjectStore('joint_routes', { keyPath: 'key' });
+      }
+      if (!db.objectStoreNames.contains('traffic_notices')) {
+        db.createObjectStore('traffic_notices', { keyPath: 'id' });
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -105,9 +132,13 @@ export class BusRepository {
     this._dbPromise = openDb();
     this._routesCache = null;
     this._stopsCache = null;
+    this._jointRoutesCache = null;
     this._catalogLock = null;
     this._kmbStopsLock = null;
     this._gtfsLock = null;
+    this._operatorNoticesCache = new Map();
+    this._tdNoticesLock = null;
+    this._lastCtbValidBounds = null;
   }
 
   async _db() {
@@ -116,17 +147,26 @@ export class BusRepository {
 
   async init() {
     if (!Prefs.getBool('hkbus_seeded')) {
-      const existing = await this.getPinnedCards();
-      if (existing.length === 0) {
-        const db = await this._db();
-        const tx = db.transaction('pinned_cards', 'readwrite');
-        const store = tx.objectStore('pinned_cards');
-        for (const c of defaultPinnedCards()) {
-          store.add(c);
+      const defaults = defaultPinnedCards();
+      if (defaults.length > 0) {
+        const existing = await this.getPinnedCards();
+        if (existing.length === 0) {
+          const db = await this._db();
+          const tx = db.transaction('pinned_cards', 'readwrite');
+          const store = tx.objectStore('pinned_cards');
+          for (const c of defaults) store.add(c);
+          await txDone(tx);
         }
-        await txDone(tx);
       }
       Prefs.setBool('hkbus_seeded', true);
+    }
+
+    // One-time schema v2 upgrade sync (populates fares, timetables, joint routes & filters CTB ghosts)
+    if (Prefs.getNum('hkbus_catalog_schema') < CATALOG_SCHEMA_VERSION) {
+      // Clear stale routes/gtfs sync timestamps so next ensures refresh cleanly while keeping pinned_cards
+      Prefs.setNum('hkbus_routes_synced', 0);
+      Prefs.setNum('hkbus_gtfs_synced', 0);
+      Prefs.setNum('hkbus_catalog_schema', CATALOG_SCHEMA_VERSION);
     }
   }
 
@@ -135,7 +175,7 @@ export class BusRepository {
   async getPinnedCards() {
     const db = await this._db();
     const rows = await idbReq(db.transaction('pinned_cards', 'readonly').objectStore('pinned_cards').getAll());
-    return rows.sort((a, b) => (a.sortOrder - b.sortOrder) || (a.id - b.id));
+    return rows.sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
   }
 
   async upsertPinnedCard(card) {
@@ -228,6 +268,34 @@ export class BusRepository {
     return count > 0;
   }
 
+  async ensureGtfsMappings(force = false) {
+    if (this._gtfsLock) return this._gtfsLock;
+    this._gtfsLock = (async () => {
+      const now = Date.now();
+      const db = await this._db();
+      const gtfsCount = await idbReq(db.transaction('route_gtfs', 'readonly').objectStore('route_gtfs').count());
+      const faresCount = await idbReq(db.transaction('route_fares', 'readonly').objectStore('route_fares').count());
+      const ttCount = await idbReq(db.transaction('route_timetables', 'readonly').objectStore('route_timetables').count());
+      const hasCtb = await this._hasCompanyStop('CTB');
+      const hasNlb = await this._hasCompanyStop('NLB');
+      const hasData = gtfsCount > 0 && faresCount > 0 && ttCount > 0 && hasCtb && hasNlb;
+      const expired = now - Prefs.getNum('hkbus_gtfs_synced') > GTFS_TTL_MS;
+      if (!force && hasData && !expired) return true;
+
+      const bundle = await api.fetchRouteFareBundle().catch(() => null);
+      if (bundle && bundle.gtfsEntries.length > 0) {
+        await this._saveRouteFareBundle(bundle);
+        this._lastCtbValidBounds = bundle.ctbValidBounds;
+        Prefs.setNum('hkbus_gtfs_synced', now);
+        return true;
+      }
+      return false;
+    })().finally(() => {
+      this._gtfsLock = null;
+    });
+    return this._gtfsLock;
+  }
+
   async ensureRouteCatalog(force = false) {
     if (this._catalogLock) return this._catalogLock;
     this._catalogLock = (async () => {
@@ -237,9 +305,12 @@ export class BusRepository {
       const expired = now - Prefs.getNum('hkbus_routes_synced') > CATALOG_TTL_MS;
       if (!force && hasData && !expired) return true;
 
+      await this.ensureGtfsMappings(false);
+      const validBounds = this._lastCtbValidBounds;
+
       const [kmb, ctb, nlb] = await Promise.all([
         api.fetchKmbAllRoutes().catch(() => null),
-        api.fetchCtbAllRoutes().catch(() => null),
+        api.fetchCtbAllRoutes(validBounds).catch(() => null),
         api.fetchNlbAllRoutes().catch(() => null),
       ]);
       const combined = [...(kmb || []), ...(ctb || []), ...(nlb || [])];
@@ -276,31 +347,6 @@ export class BusRepository {
     return this._kmbStopsLock;
   }
 
-  async ensureGtfsMappings(force = false) {
-    if (this._gtfsLock) return this._gtfsLock;
-    this._gtfsLock = (async () => {
-      const now = Date.now();
-      const db = await this._db();
-      const gtfsCount = await idbReq(db.transaction('route_gtfs', 'readonly').objectStore('route_gtfs').count());
-      const hasCtb = await this._hasCompanyStop('CTB');
-      const hasNlb = await this._hasCompanyStop('NLB');
-      const hasData = gtfsCount > 0 && hasCtb && hasNlb;
-      const expired = now - Prefs.getNum('hkbus_gtfs_synced') > GTFS_TTL_MS;
-      if (!force && hasData && !expired) return true;
-
-      const bundle = await api.fetchRouteFareBundle().catch(() => null);
-      if (bundle && bundle.gtfsEntries.length > 0) {
-        await this._saveRouteFareBundle(bundle);
-        Prefs.setNum('hkbus_gtfs_synced', now);
-        return true;
-      }
-      return false;
-    })().finally(() => {
-      this._gtfsLock = null;
-    });
-    return this._gtfsLock;
-  }
-
   async _saveRouteFareBundle(bundle) {
     const db = await this._db();
     // 1. GTFS mappings
@@ -313,11 +359,42 @@ export class BusRepository {
       }
       await txDone(tx);
     }
-    // 2. CTB & NLB stops
+    // 2. Timetables
+    if (bundle.timetables?.length) {
+      const tx = db.transaction('route_timetables', 'readwrite');
+      const store = tx.objectStore('route_timetables');
+      store.clear();
+      for (const t of bundle.timetables) {
+        store.put({ ...t, key: rKey(t.company, t.route, t.bound, t.serviceType) });
+      }
+      await txDone(tx);
+    }
+    // 3. Fares
+    if (bundle.fares?.length) {
+      const tx = db.transaction('route_fares', 'readwrite');
+      const store = tx.objectStore('route_fares');
+      store.clear();
+      for (const f of bundle.fares) {
+        store.put({ ...f, key: rKey(f.company, f.route, f.bound, f.serviceType) });
+      }
+      await txDone(tx);
+    }
+    // 4. Joint routes
+    if (bundle.jointRoutes?.length) {
+      const tx = db.transaction('joint_routes', 'readwrite');
+      const store = tx.objectStore('joint_routes');
+      store.clear();
+      for (const j of bundle.jointRoutes) {
+        store.put({ ...j, key: `${j.route}|${j.kmbBound}|${j.ctbBound}|${j.serviceType}` });
+      }
+      await txDone(tx);
+      this._jointRoutesCache = bundle.jointRoutes;
+    }
+    // 5. CTB & NLB stops
     if (bundle.ctbNlbStops.length > 0) {
       await this._upsertStops(bundle.ctbNlbStops);
     }
-    // 3. Seed route_stops where no fresh API data exists + build stop_routes reverse index
+    // 6. Seed route_stops where no fresh API data exists + build stop_routes reverse index
     if (bundle.ctbNlbRouteStops.length > 0) {
       await this._seedRouteStopsIfNotFresh(bundle.ctbNlbRouteStops);
     }
@@ -343,7 +420,7 @@ export class BusRepository {
           bound: seed.bound,
           serviceType: seed.serviceType,
           items: seed.stops,
-          updatedAt: 0, // keeps live API refresh enabled when user opens route detail
+          updatedAt: 0,
         });
       }
       const routeRef = { company: seed.company, route: seed.route, bound: seed.bound, serviceType: seed.serviceType };
@@ -367,7 +444,7 @@ export class BusRepository {
   }
 
   async _updateReverseIndexForRoute(company, route, bound, serviceType, items) {
-    if (company === 'KMB') return; // KMB has native /stop-eta endpoint
+    if (company === 'KMB') return;
     const db = await this._db();
     const uniqueStopIds = [...new Set(items.map(([, id]) => id))];
     const tx = db.transaction('stop_routes', 'readwrite');
@@ -421,6 +498,50 @@ export class BusRepository {
     return map;
   }
 
+  async _getFareEntry(company, route, bound, serviceType) {
+    const db = await this._db();
+    return idbReq(
+      db.transaction('route_fares', 'readonly').objectStore('route_fares').get(rKey(company, route, bound, serviceType))
+    );
+  }
+
+  async loadRouteTimetable(company, route, bound, serviceType) {
+    await this.ensureGtfsMappings(false);
+    const db = await this._db();
+    const exact = await idbReq(
+      db.transaction('route_timetables', 'readonly').objectStore('route_timetables').get(rKey(company, route, bound, serviceType))
+    );
+    if (exact) return exact;
+    const all = await idbReq(db.transaction('route_timetables', 'readonly').objectStore('route_timetables').getAll());
+    return all.find((t) => t.company === company && t.route === route && t.bound === bound) || null;
+  }
+
+  async _getAllJointRoutes() {
+    if (this._jointRoutesCache) return this._jointRoutesCache;
+    const db = await this._db();
+    const rows = await idbReq(db.transaction('joint_routes', 'readonly').objectStore('joint_routes').getAll());
+    this._jointRoutesCache = rows;
+    return rows;
+  }
+
+  async getJointPartner(company, route, bound, serviceType) {
+    if (company === 'NLB') return null;
+    const all = await this._getAllJointRoutes();
+    if (company === 'KMB') {
+      const st = serviceType || '1';
+      return (
+        all.find((j) => j.route === route && j.kmbBound === bound && j.serviceType === st) ||
+        all.find((j) => j.route === route && j.kmbBound === bound) ||
+        null
+      );
+    }
+    return (
+      all.find((j) => j.route === route && j.ctbBound === bound && j.serviceType === '1') ||
+      all.find((j) => j.route === route && j.ctbBound === bound) ||
+      null
+    );
+  }
+
   async searchRoutes(query, companyFilter) {
     const q = String(query ?? '').trim();
     const qLower = q.toLowerCase();
@@ -450,7 +571,9 @@ export class BusRepository {
       if (numCmp !== 0) return numCmp;
       const coCmp = (coRank[a.company] ?? 9) - (coRank[b.company] ?? 9);
       if (coCmp !== 0) return coCmp;
-      return String(a.bound).localeCompare(String(b.bound));
+      const bCmp = String(a.bound).localeCompare(String(b.bound));
+      if (bCmp !== 0) return bCmp;
+      return (parseIntOrNull(a.serviceType) ?? 99) - (parseIntOrNull(b.serviceType) ?? 99);
     });
     return filtered;
   }
@@ -459,6 +582,7 @@ export class BusRepository {
 
   async loadRouteDirections(company, route, serviceType) {
     await this.ensureRouteCatalog(false);
+    await this.ensureGtfsMappings(false);
     if (company === 'KMB') await this.ensureKmbStopsCatalog(false);
 
     const getMeta = async () => {
@@ -482,6 +606,29 @@ export class BusRepository {
     return this._loadNlbDirections(metaRoutes);
   }
 
+  _attachFaresAndPartner(stops, fareEntry, joint, company) {
+    const fares = fareEntry?.fares || [];
+    const faresHoliday = fareEntry?.faresHoliday || [];
+    const partnerStops = joint ? (company === 'KMB' ? joint.ctbStops : joint.kmbStops) : [];
+    const partnerCo = joint ? (company === 'KMB' ? 'CTB' : 'KMB') : null;
+    const partnerBound = joint ? (company === 'KMB' ? joint.ctbBound : joint.kmbBound) : null;
+    const partnerSvc = joint ? (company === 'KMB' ? '' : joint.serviceType) : '';
+
+    return stops.map((item, idx) => {
+      const fare = fares[idx] || (fares.length > 0 && idx === 0 ? fares[0] : null);
+      const fareHoliday = faresHoliday[idx] || (faresHoliday.length > 0 && idx === 0 ? faresHoliday[0] : null);
+      const pStopId = partnerStops && partnerStops.length === stops.length ? partnerStops[idx] : null;
+      return {
+        ...item,
+        fare: fare || null,
+        fareHoliday: fareHoliday || null,
+        partnerStop: pStopId
+          ? { company: partnerCo, bound: partnerBound, serviceType: partnerSvc, stopId: pStopId, seq: idx + 1 }
+          : null,
+      };
+    });
+  }
+
   async _loadKmbDirections(route, serviceType, metaRoutes) {
     const metaMap = new Map(metaRoutes.map((m) => [m.bound, m]));
     const bounds = ['O', 'I'].filter((b) => metaMap.has(b) || metaMap.size === 0);
@@ -501,7 +648,11 @@ export class BusRepository {
         }
         if (seqIds.length === 0) return null;
 
-        const cached = await this._getStopsByIds('KMB', seqIds.map(([, id]) => id));
+        const [cached, fareEntry, joint] = await Promise.all([
+          this._getStopsByIds('KMB', seqIds.map(([, id]) => id)),
+          this._getFareEntry('KMB', route, b, serviceType),
+          this.getJointPartner('KMB', route, b, serviceType),
+        ]);
         const missing = [...new Set(seqIds.map(([, id]) => id).filter((id) => !cached.has(id)))];
         if (missing.length > 0) {
           const fetchedStops = (
@@ -513,7 +664,7 @@ export class BusRepository {
           }
         }
 
-        const stops = seqIds.map(([seq, id]) => ({
+        const rawStops = seqIds.map(([seq, id]) => ({
           seq,
           stop: cached.get(id) || { company: 'KMB', stopId: id, nameEn: `Stop ${seq}`, nameTc: `車站 ${seq}`, lat: null, lon: null },
           etas: [],
@@ -521,6 +672,7 @@ export class BusRepository {
           noteTc: '',
           loaded: false,
         }));
+        const stops = this._attachFaresAndPartner(rawStops, fareEntry, joint, 'KMB');
         const meta = metaMap.get(b);
         return {
           bound: b,
@@ -528,6 +680,8 @@ export class BusRepository {
           origTc: meta?.origTc || stops[0]?.stop.nameTc || '',
           destEn: meta?.destEn || stops[stops.length - 1]?.stop.nameEn || '',
           destTc: meta?.destTc || stops[stops.length - 1]?.stop.nameTc || '',
+          fullFare: fareEntry?.fares?.[0] || null,
+          jointPartner: joint ? { company: 'CTB', bound: joint.ctbBound, serviceType: '' } : null,
           stops,
         };
       })
@@ -540,7 +694,7 @@ export class BusRepository {
     const sem = api.createSemaphore(6);
 
     const dirs = await Promise.all(
-      ['O', 'I'].map(async (b) => {
+      ['O', 'I'].filter((b) => metaMap.has(b) || metaMap.size === 0).map(async (b) => {
         const entry = await this._getRouteStopEntry('CTB', route, b, '');
         let seqIds = entry?.items || [];
         const isStale = Date.now() - (entry?.updatedAt || 0) > CATALOG_TTL_MS;
@@ -553,7 +707,11 @@ export class BusRepository {
         }
         if (seqIds.length === 0) return null;
 
-        const cached = await this._getStopsByIds('CTB', seqIds.map(([, id]) => id));
+        const [cached, fareEntry, joint] = await Promise.all([
+          this._getStopsByIds('CTB', seqIds.map(([, id]) => id)),
+          this._getFareEntry('CTB', route, b, ''),
+          this.getJointPartner('CTB', route, b, ''),
+        ]);
         const missing = [...new Set(seqIds.map(([, id]) => id).filter((id) => !cached.has(id)))];
         if (missing.length > 0) {
           const fetchedStops = (
@@ -565,7 +723,7 @@ export class BusRepository {
           }
         }
 
-        const stops = seqIds.map(([seq, id]) => ({
+        const rawStops = seqIds.map(([seq, id]) => ({
           seq,
           stop: cached.get(id) || { company: 'CTB', stopId: id, nameEn: `Stop ${seq}`, nameTc: `車站 ${seq}`, lat: null, lon: null },
           etas: [],
@@ -573,6 +731,7 @@ export class BusRepository {
           noteTc: '',
           loaded: false,
         }));
+        const stops = this._attachFaresAndPartner(rawStops, fareEntry, joint, 'CTB');
         const meta = metaMap.get(b);
         return {
           bound: b,
@@ -580,6 +739,8 @@ export class BusRepository {
           origTc: meta?.origTc || stops[0]?.stop.nameTc || '',
           destEn: meta?.destEn || stops[stops.length - 1]?.stop.nameEn || '',
           destTc: meta?.destTc || stops[stops.length - 1]?.stop.nameTc || '',
+          fullFare: fareEntry?.fares?.[0] || null,
+          jointPartner: joint ? { company: 'KMB', bound: joint.kmbBound, serviceType: joint.serviceType } : null,
           stops,
         };
       })
@@ -621,7 +782,8 @@ export class BusRepository {
         }
         if (seqIds.length === 0) return null;
 
-        const stops = seqIds.map(([seq, id]) => ({
+        const fareEntry = await this._getFareEntry('NLB', meta.route, routeId, '');
+        const rawStops = seqIds.map(([seq, id]) => ({
           seq,
           stop: stopMap.get(id) || { company: 'NLB', stopId: id, nameEn: `Stop ${seq}`, nameTc: `車站 ${seq}`, lat: null, lon: null },
           etas: [],
@@ -629,12 +791,15 @@ export class BusRepository {
           noteTc: '',
           loaded: false,
         }));
+        const stops = this._attachFaresAndPartner(rawStops, fareEntry, null, 'NLB');
         return {
           bound: routeId,
           origEn: meta.origEn,
           origTc: meta.origTc,
           destEn: meta.destEn,
           destTc: meta.destTc,
+          fullFare: fareEntry?.fares?.[0] || null,
+          jointPartner: null,
           stops,
         };
       })
@@ -657,21 +822,30 @@ export class BusRepository {
     }
     const result = new Map();
     for (const [k, list] of grouped.entries()) {
-      result.set(k, this._rowsToStopEtaResult(list));
+      result.set(k, this._rowsToStopEtaResult(list, 'KMB'));
     }
     return result;
   }
 
-  _rowsToStopEtaResult(rows) {
+  _rowsToStopEtaResult(rows, company) {
     let noteEn = '';
     let noteTc = '';
     const etas = [];
     for (const d of rows) {
       const t = parseBusTimestamp(d.eta);
       if (t != null) {
+        const sched = isScheduledBus(d.rmk_en, d.rmk_tc);
+        const departed = !sched;
+        // Citybus API has no departed flag; avoid misleading blue "Live" badge
+        const liveConfirmed = company === 'KMB' && departed;
         etas.push({
           etaEpochSeconds: t,
-          scheduled: isScheduledBus(d.rmk_en, d.rmk_tc),
+          scheduled: sched,
+          departed,
+          liveConfirmed,
+          wheelchair: false,
+          variantNote: '',
+          operatorTag: null,
           rmkEn: String(d.rmk_en ?? '').trim(),
           rmkTc: String(d.rmk_tc ?? '').trim(),
         });
@@ -684,6 +858,13 @@ export class BusRepository {
     return { etas, noteEn, noteTc };
   }
 
+  mergeJointEtas(primaryEtas, partnerEtas, primaryCo, partnerCo) {
+    if (!partnerEtas || partnerEtas.length === 0) return primaryEtas || [];
+    const taggedPrimary = (primaryEtas || []).map((e) => ({ ...e, operatorTag: e.operatorTag || primaryCo }));
+    const taggedPartner = partnerEtas.map((e) => ({ ...e, operatorTag: e.operatorTag || partnerCo }));
+    return [...taggedPrimary, ...taggedPartner].sort((a, b) => a.etaEpochSeconds - b.etaEpochSeconds);
+  }
+
   async fetchSingleStopEta(company, route, serviceType, bound, stopId, seq, lang) {
     if (company === 'KMB') {
       const rows = await api.fetchKmbSingleStopEta(stopId, route, serviceType);
@@ -691,7 +872,7 @@ export class BusRepository {
       const entry = await this._getRouteStopEntry('KMB', route, bound, serviceType);
       const isDup = (entry?.items || []).filter(([, id]) => id === stopId).length > 1;
       const target = filterEtaRowsBySeq(dirRows, seq, isDup, (r) => parseIntOrNull(r.seq));
-      return this._rowsToStopEtaResult(target);
+      return this._rowsToStopEtaResult(target, 'KMB');
     }
     if (company === 'CTB') {
       const rows = await api.fetchCtbStopRouteEta(stopId, route);
@@ -699,7 +880,7 @@ export class BusRepository {
       const entry = await this._getRouteStopEntry('CTB', route, bound, '');
       const isDup = (entry?.items || []).filter(([, id]) => id === stopId).length > 1;
       const target = filterEtaRowsBySeq(dirRows, seq, isDup, (r) => parseIntOrNull(r.seq));
-      return this._rowsToStopEtaResult(target);
+      return this._rowsToStopEtaResult(target, 'CTB');
     }
     const { etas, message } = await api.fetchNlbStopEta(bound, stopId, lang);
     etas.sort((a, b) => a.etaEpochSeconds - b.etaEpochSeconds);
@@ -743,9 +924,7 @@ export class BusRepository {
         }
       }
     }
-    if (resolvedAny) {
-      cards = await this.getPinnedCards();
-    }
+    if (resolvedAny) cards = await this.getPinnedCards();
 
     const results = new Map();
     const kmbCards = cards.filter((c) => c.company === 'KMB' && c.stopId);
@@ -759,18 +938,35 @@ export class BusRepository {
       })
     );
 
+    const mergeCardPartner = async (card, seq, baseRes) => {
+      if (card.company === 'NLB' || seq == null) return baseRes;
+      const joint = await this.getJointPartner(card.company, card.route, card.bound, card.serviceType);
+      if (!joint) return baseRes;
+      const pStops = card.company === 'KMB' ? joint.ctbStops : joint.kmbStops;
+      const pStopId = pStops?.[seq - 1];
+      if (!pStopId) return baseRes;
+      const pCo = card.company === 'KMB' ? 'CTB' : 'KMB';
+      const pBound = card.company === 'KMB' ? joint.ctbBound : joint.kmbBound;
+      const pSvc = card.company === 'KMB' ? '' : joint.serviceType;
+      const pRes = await this.fetchSingleStopEta(pCo, card.route, pSvc, pBound, pStopId, seq, lang).catch(() => null);
+      if (!pRes || pRes.etas.length === 0) return baseRes;
+      return {
+        etas: this.mergeJointEtas(baseRes.etas, pRes.etas, card.company, pCo),
+        noteEn: baseRes.noteEn || pRes.noteEn,
+        noteTc: baseRes.noteTc || pRes.noteTc,
+      };
+    };
+
     for (const card of kmbCards) {
       const map = kmbRouteEtaMap.get(`${card.route}|${card.serviceType || '1'}`);
       const entry = await this._getRouteStopEntry('KMB', card.route, card.bound, card.serviceType || '1');
       const seq = this._resolvePinnedStopSeq(card, entry?.items || []);
-      const res = map && seq != null ? map.get(`${card.bound}|${seq}`) : null;
-      if (res) {
-        results.set(card.id, res);
-      } else {
-        const fb = await this.fetchSingleStopEta('KMB', card.route, card.serviceType || '1', card.bound, card.stopId, seq, lang).catch(() => null);
-        if (fb) results.set(card.id, fb);
-        else failedCardIds.add(card.id);
+      let res = map && seq != null ? map.get(`${card.bound}|${seq}`) : null;
+      if (!res) {
+        res = await this.fetchSingleStopEta('KMB', card.route, card.serviceType || '1', card.bound, card.stopId, seq, lang).catch(() => null);
       }
+      if (res) results.set(card.id, await mergeCardPartner(card, seq, res));
+      else failedCardIds.add(card.id);
     }
 
     const otherCards = cards.filter((c) => c.company !== 'KMB' && c.stopId);
@@ -779,7 +975,7 @@ export class BusRepository {
         const entry = await this._getRouteStopEntry(card.company, card.route, card.bound, card.serviceType || '');
         const seq = this._resolvePinnedStopSeq(card, entry?.items || []);
         const res = await this.fetchSingleStopEta(card.company, card.route, card.serviceType || '', card.bound, card.stopId, seq, lang).catch(() => null);
-        if (res) results.set(card.id, res);
+        if (res) results.set(card.id, await mergeCardPartner(card, seq, res));
         else failedCardIds.add(card.id);
       })
     );
@@ -787,9 +983,9 @@ export class BusRepository {
     return { cards, results, failedCardIds };
   }
 
-  // ---- Nearby Stops ----
+  // ---- Nearby Stops (Merged) ----
 
-  async findNearbyStops(lat, lon, radiusMeters) {
+  async findNearbyStopGroups(lat, lon, radiusMeters) {
     await Promise.all([
       this.ensureKmbStopsCatalog(false),
       this.ensureGtfsMappings(false),
@@ -813,12 +1009,18 @@ export class BusRepository {
     for (const stop of this._stopsCache) {
       if (stop.lat < minLat || stop.lat > maxLat || stop.lon < minLon || stop.lon > maxLon) continue;
       const dist = haversineMeters(lat, lon, stop.lat, stop.lon);
-      if (dist <= radiusMeters) {
-        out.push({ stop, distanceMeters: dist });
-      }
+      if (dist <= radiusMeters) out.push({ stop, distanceMeters: dist });
     }
     out.sort((a, b) => a.distanceMeters - b.distanceMeters);
-    return out;
+    return groupNearbyStops(out);
+  }
+
+  async fetchNearbyGroupEtas(group, lang) {
+    const outcomes = await Promise.all(group.stops.map((s) => this.fetchNearbyStopEtas(s, lang)));
+    const allOk = outcomes.some((o) => !o.failed);
+    if (!allOk) return { routes: [], failed: true };
+    const flat = outcomes.flatMap((o) => o.routes);
+    return { routes: deduplicateNearbyRoutes(flat), failed: false };
   }
 
   async fetchNearbyStopEtas(stop, lang) {
@@ -842,9 +1044,14 @@ export class BusRepository {
           .map((d) => {
             const t = parseBusTimestamp(d.eta);
             if (t == null) return null;
+            const sched = isScheduledBus(d.rmk_en, d.rmk_tc);
             return {
               etaEpochSeconds: t,
-              scheduled: isScheduledBus(d.rmk_en, d.rmk_tc),
+              scheduled: sched,
+              departed: !sched,
+              liveConfirmed: !sched,
+              wheelchair: false,
+              variantNote: '',
               rmkEn: String(d.rmk_en ?? '').trim(),
               rmkTc: String(d.rmk_tc ?? '').trim(),
             };
@@ -853,6 +1060,7 @@ export class BusRepository {
           .sort((a, b) => a.etaEpochSeconds - b.etaEpochSeconds);
         return {
           company: 'KMB',
+          stopId: stop.stopId,
           route,
           bound,
           serviceType,
@@ -894,6 +1102,7 @@ export class BusRepository {
             ok: res != null,
             item: {
               company: ref.company,
+              stopId: stop.stopId,
               route: ref.route,
               bound: ref.bound,
               serviceType: ref.serviceType,
@@ -910,6 +1119,72 @@ export class BusRepository {
     if (valid.every((o) => !o.ok)) return { routes: [], failed: true };
     const routes = valid.map((o) => o.item).sort((a, b) => compareRouteNumber(a.route, b.route));
     return { routes, failed: false };
+  }
+
+  // ---- Route Notices (Official KMB/LWB + TD XML) ----
+
+  async loadAllTdNotices(force = false) {
+    if (this._tdNoticesLock) return this._tdNoticesLock;
+    this._tdNoticesLock = (async () => {
+      const now = Date.now();
+      const db = await this._db();
+      const cachedRows = await idbReq(db.transaction('traffic_notices', 'readonly').objectStore('traffic_notices').getAll());
+      const expired = now - Prefs.getNum('hkbus_td_notices_synced') > TD_NOTICES_TTL_MS;
+      if (!force && cachedRows.length > 0 && !expired) {
+        return cachedRows.sort((a, b) => (a.isUrgent === b.isUrgent ? 0 : a.isUrgent ? -1 : 1));
+      }
+
+      const [special, general] = await Promise.all([
+        api.fetchTdSpecialTrafficNews().catch(() => null),
+        api.fetchTdTrafficNotices().catch(() => null),
+      ]);
+      if (special != null || general != null) {
+        const merged = [...(special || []), ...(general || [])];
+        const tx = db.transaction('traffic_notices', 'readwrite');
+        const store = tx.objectStore('traffic_notices');
+        store.clear();
+        for (const n of merged) store.put(n);
+        await txDone(tx);
+        Prefs.setNum('hkbus_td_notices_synced', now);
+        return merged;
+      }
+      return cachedRows;
+    })().finally(() => {
+      this._tdNoticesLock = null;
+    });
+    return this._tdNoticesLock;
+  }
+
+  async _loadOfficialKmbNotices(route, bound, force = false) {
+    const key = `KMB|${route}|${bound}`;
+    const now = Date.now();
+    const cached = this._operatorNoticesCache.get(key);
+    if (!force && cached && now - cached.ts < OPERATOR_NOTICES_TTL_MS) {
+      return cached.items;
+    }
+    const items = await api.fetchKmbRouteNotices(route, bound).catch(() => null);
+    if (items != null) {
+      this._operatorNoticesCache.set(key, { ts: now, items });
+      return items;
+    }
+    return cached?.items || [];
+  }
+
+  async loadRouteNotices(company, route, bound = 'O', force = false) {
+    const [official, allTd] = await Promise.all([
+      company === 'KMB' ? this._loadOfficialKmbNotices(route, bound, force) : Promise.resolve([]),
+      this.loadAllTdNotices(force),
+    ]);
+    const matchedTd = filterNoticesForRoute(allTd, company, route);
+    // Keep official KMB/LWB notices directly attached (they are already scoped by the operator API)
+    const combined = [...official, ...matchedTd];
+    const seen = new Set();
+    const deduped = combined.filter((n) => {
+      if (seen.has(n.id)) return false;
+      seen.add(n.id);
+      return true;
+    });
+    return { routeNotices: deduped, allTdNotices: allTd };
   }
 
   // ---- Road Geometry ----
@@ -961,16 +1236,17 @@ export class BusRepository {
   }
 
   /**
-   * Downloads latest data FIRST and only replaces local caches on success.
+   * Downloads latest data FIRST and only replaces local caches on success (favorites preserved).
    */
   async forceRefreshAllBusData() {
     const now = Date.now();
-    const [kmb, ctb, nlb, kmbStops, bundle] = await Promise.all([
+    const bundle = await api.fetchRouteFareBundle().catch(() => null);
+    const validBounds = bundle?.ctbValidBounds || this._lastCtbValidBounds;
+    const [kmb, ctb, nlb, kmbStops] = await Promise.all([
       api.fetchKmbAllRoutes().catch(() => null),
-      api.fetchCtbAllRoutes().catch(() => null),
+      api.fetchCtbAllRoutes(validBounds).catch(() => null),
       api.fetchNlbAllRoutes().catch(() => null),
       api.fetchKmbAllStops().catch(() => null),
-      api.fetchRouteFareBundle().catch(() => null),
     ]);
 
     const combined = [...(kmb || []), ...(ctb || []), ...(nlb || [])];
@@ -994,8 +1270,11 @@ export class BusRepository {
     }
     if (gtfsOk) {
       await this._saveRouteFareBundle(bundle);
+      this._lastCtbValidBounds = bundle.ctbValidBounds;
       Prefs.setNum('hkbus_gtfs_synced', now);
+      Prefs.setNum('hkbus_catalog_schema', CATALOG_SCHEMA_VERSION);
     }
+    this._operatorNoticesCache.clear();
 
     return {
       routesOk,

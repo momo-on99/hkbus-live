@@ -1,47 +1,32 @@
-# 香港巴士到站（HK Bus Live）iOS 免 App Store 安裝版使用說明
+# 香港巴士到站（HK Bus Live）iOS 免 App Store 安裝版使用說明（v1.4.3-ios）
 
-本版本為 **HK Bus Live v1.3.2 iOS 網頁應用程式（PWA）**，無需 App Store、無需 Mac、無需每 7 天重新簽章，**永久有效**。
-所有香港巴士（九巴／龍運／城巴／嶼巴）與地政總署官方地圖 API 均已實測支援瀏覽器直接存取（免 API Key、免後端伺服器）。
+本版本為 **HK Bus Live `v1.4.3-ios`（Build 10）iOS 網頁應用程式（PWA）**，與 Android `v1.4.3` 全面對齊功能與資料品質；無需 App Store、無需 Mac、無需每 7 天重新簽章，**永久有效**。
 
----
-
-## 第一步：部署到免費 HTTPS 靜態網站（只需一次，約 1 分鐘）
-
-由於 iOS Safari 需要透過 `https://` 網址才能啟用定位（GPS）、離線快取與主畫面安裝，推薦以下任一種**完全免費**的方法：
-
-### 方法 A：Netlify Drop（最簡單，免寫程式、10 秒完成）
-1. 打開 [https://app.netlify.com/drop](https://app.netlify.com/drop)（可免費註冊帳號以永久保留網址）。
-2. 解壓 `HKBusLive-ios-pwa-v1.3.2.zip`，將整個資料夾（內含 `index.html`）直接拖曳進網頁虛線框。
-3. 上傳完成後會取得一組專屬 `https://xxxx.netlify.app` 網址，即可分享給任何 iPhone 使用。
-
-### 方法 B：Cloudflare Pages（全球高速、不限流量）
-1. 登入 Cloudflare Dashboard → **Workers & Pages** → **Create** → **Pages** → **Upload assets**。
-2. 直接上傳 `HKBusLive-ios-pwa-v1.3.2.zip`，部署後即獲得 `https://xxxx.pages.dev` 網址。
-
-### 方法 C：GitHub Pages
-1. 建立免費 GitHub Repo 並上傳解壓後的全部檔案（`index.html` 位於根目錄）。
-2. 到 Repo **Settings → Pages** 選擇 `main` 分支根目錄 → Save，即可取得 `https://<帳號>.github.io/<repo>/`。
+線上永久網址：**https://momo-on99.github.io/hkbus-live/**
 
 ---
 
-## 第二步：在 iPhone 上安裝（免 App Store）
+## v1.4.3-ios 新增功能總覽
 
-1. 使用 iPhone **Safari**（必須用 Safari，不可用 Chrome 或 LINE 內建瀏覽器）開啟上述 HTTPS 網址。
+- **官方單線路線消息（改路／改站／即時交通）**：九巴／龍運已直接內嵌官方 `getAnnounce` 通告（含即時事件內文與 PDF／網頁按鈕），並整合運輸署特別交通消息與 180 天內有效之交通通告；城巴與嶼巴因瀏覽器 CORS 限制，提供一鍵開啟官方路線通告頁按鈕。
+- **首次開啟空白主頁**：不再預設塞入示範路線，使用者可自行搜尋並釘選常用車站（升級覆蓋安裝保留既有收藏）。
+- **設定分頁**：繁體中文／English 語言切換、咖啡色／海藍色／經典藍主題配色（跟隨系統淺／深色）、版本資訊及一鍵強制同步全部路線資料。
+- **附近合併與去重**：自動合併 35 m 內或 150 m 內同名跨公司車站，並去重重複路線班次。
+- **三巴全量資料品質對齊**：濾除城巴幽靈方向、展開 51 條循環線時間表與折線、90 條聯營線雙邊 ETA 合併、全程／分段／假日票價與 NLB 輪椅圖示、龍運橙色識別與特別班 `#N` 徽章、跨午夜時間表「翌日」顯示、城巴統一顯示「預計班次」。
+- **即時刷新體驗**：每次開啟／返回 App 自動強制更新到站時間；Service Worker 改採 Network-First，聯網開啟主畫面圖示立即取得最新版本。
+
+---
+
+## 在 iPhone 上安裝（免 App Store）
+
+1. 使用 iPhone **Safari**（勿用 LINE / WhatsApp 內建瀏覽器或 Chrome）開啟 [https://momo-on99.github.io/hkbus-live/](https://momo-on99.github.io/hkbus-live/)。
 2. 點擊畫面底部的 **「分享」圖示**（方框向上箭頭）。
-3. 往下滑動並選擇 **「加入主畫面」（Add to Home Screen）**。
-4. 確認名稱為「**香港巴士到站**」，點擊右上角 **「新增」（Add）**。
-5. 返回主畫面即可看到專屬雙層巴士圖示！點開後為**無網址列全螢幕原生體驗**，自動跟隨 iPhone 淺色／深色模式。
+3. 選擇 **「加入主畫面」（Add to Home Screen）** → 按右上角 **「新增」**。
+4. 回到桌面點選專屬圖示即可全螢幕使用；若先前已安裝舊版，重新開啟即自動同步更新，收藏路線全數保留。
 
 ---
 
-## 第三步：定位權限設定（附近車站功能）
+## 自行部署（備用：Netlify / Cloudflare Pages / GitHub Pages）
 
-- 首次點「附近」分頁並按「取得目前位置」時，請選擇 **「使用 App 期間允許」**。
-- 若誤按拒絕，可到 iPhone **「設定 → 隱私權與安全性 → 定位服務 → Safari 網站」** 重新改為「使用 App 期間」。
-
----
-
-## 注意事項
-
-- iOS PWA 與 Android App 的收藏清單各自獨立儲存在本機（iOS 使用 IndexedDB）。
-- 若日後有新版 PWA 更新，只要重新上傳覆蓋同一個網址，iPhone 主畫面 App 開啟時會自動更新，**不需要重新加入主畫面**，原本收藏路線也會保留。
+- 檔案位置：`Google Drive / Bus app / App file / HKBusLive-ios-pwa-v1.4.3.zip`（已排除 `tests/`，解壓後直接上傳即可，根目錄含 `index.html`）。
+- 必須使用 `https://` 網址才能啟用 GPS 定位與離線快取。

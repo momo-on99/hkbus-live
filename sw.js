@@ -1,5 +1,5 @@
-// HK Bus Live iOS PWA — Service Worker (caches static app shell; passes live bus/map APIs straight to network)
-const CACHE_NAME = 'hkbus-live-ios-v1.3.2';
+// HK Bus Live iOS PWA v1.4.3 — Service Worker (network-first shell for instant updates; offline fallback)
+const CACHE_NAME = 'hkbus-live-ios-v1.4.3';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -20,7 +20,10 @@ const SHELL_ASSETS = [
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS)).then(() => self.skipWaiting())
+    caches
+      .open(CACHE_NAME)
+      .then((cache) => cache.addAll(SHELL_ASSETS))
+      .then(() => self.skipWaiting())
   );
 });
 
@@ -38,21 +41,19 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
 
-  // Never cache external APIs or map tiles in SW (IndexedDB handles offline bus catalogs & polylines).
+  // Never cache external bus/notice/map APIs in SW (IndexedDB handles offline catalogs & polylines).
   if (url.origin !== self.location.origin) return;
 
+  // Network-first for app shell so online iPhones immediately receive updates on reopen.
   event.respondWith(
-    caches.match(req).then((cached) => {
-      const networkFetch = fetch(req)
-        .then((resp) => {
-          if (resp && resp.status === 200 && resp.type === 'basic') {
-            const copy = resp.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-          }
-          return resp;
-        })
-        .catch(() => cached);
-      return cached || networkFetch;
-    })
+    fetch(req)
+      .then((resp) => {
+        if (resp && resp.status === 200 && resp.type === 'basic') {
+          const copy = resp.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+        }
+        return resp;
+      })
+      .catch(() => caches.match(req))
   );
 });
