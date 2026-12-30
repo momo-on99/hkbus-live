@@ -137,6 +137,7 @@ export class BusRepository {
     this._kmbStopsLock = null;
     this._gtfsLock = null;
     this._operatorNoticesCache = new Map();
+    this._snapshotCache = null; // { ts, data }
     this._tdNoticesLock = null;
     this._lastCtbValidBounds = null;
   }
@@ -182,7 +183,11 @@ export class BusRepository {
     const db = await this._db();
     const all = await this.getPinnedCards();
     const match = all.find(
-      (c) => c.company === card.company && c.route === card.route && (c.serviceType || '') === (card.serviceType || '')
+      (c) =>
+        c.company === card.company &&
+        c.route === card.route &&
+        (c.serviceType || '') === (card.serviceType || '') &&
+        c.bound === card.bound
     );
     const tx = db.transaction('pinned_cards', 'readwrite');
     const store = tx.objectStore('pinned_cards');
@@ -1170,21 +1175,56 @@ export class BusRepository {
     return cached?.items || [];
   }
 
+  async _loadOperatorSnapshot(force = false) {
+    const now = Date.now();
+    if (!force && this._snapshotCache && now - this._snapshotCache.ts < OPERATOR_NOTICES_TTL_MS) {
+      return { data: this._snapshotCache.data, failed: false };
+    }
+    const snap = await api.fetchOperatorNoticesSnapshot().catch(() => null);
+    if (snap && typeof snap === 'object') {
+      this._snapshotCache = { ts: now, data: snap };
+      return { data: snap, failed: false };
+    }
+    if (this._snapshotCache) {
+      return { data: this._snapshotCache.data, failed: false };
+    }
+    return { data: null, failed: true };
+  }
+
   async loadRouteNotices(company, route, bound = 'O', force = false) {
-    const [official, allTd] = await Promise.all([
-      company === 'KMB' ? this._loadOfficialKmbNotices(route, bound, force) : Promise.resolve([]),
+    let officialPromise;
+    if (company === 'KMB') {
+      officialPromise = this._loadOfficialKmbNotices(route, bound, force).then((items) => ({
+        items,
+        updatedAt: null,
+        failed: false,
+      }));
+    } else {
+      officialPromise = this._loadOperatorSnapshot(force).then(({ data, failed }) => ({
+        items: data ? api.parseOperatorNoticesSnapshot(data, company, route) : [],
+        updatedAt: data?.updatedAt || null,
+        failed,
+      }));
+    }
+
+    const [officialRes, allTd] = await Promise.all([
+      officialPromise,
       this.loadAllTdNotices(force),
     ]);
     const matchedTd = filterNoticesForRoute(allTd, company, route);
-    // Keep official KMB/LWB notices directly attached (they are already scoped by the operator API)
-    const combined = [...official, ...matchedTd];
+    const combined = [...officialRes.items, ...matchedTd];
     const seen = new Set();
     const deduped = combined.filter((n) => {
       if (seen.has(n.id)) return false;
       seen.add(n.id);
       return true;
     });
-    return { routeNotices: deduped, allTdNotices: allTd };
+    return {
+      routeNotices: deduped,
+      allTdNotices: allTd,
+      operatorNoticesUpdatedAt: officialRes.updatedAt,
+      operatorFetchFailed: officialRes.failed,
+    };
   }
 
   // ---- Road Geometry ----

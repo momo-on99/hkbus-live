@@ -21,8 +21,8 @@ import {
   parseIntOrNull,
 } from './utils.js';
 
-const APP_VERSION = '1.4.3-ios';
-const APP_BUILD = 10;
+const APP_VERSION = '1.4.4-ios';
+const APP_BUILD = 11;
 
 const repo = new BusRepository();
 
@@ -95,7 +95,13 @@ const state = {
   detailTimetable: null,
   detailNotices: [],
   detailAllTdNotices: [],
+  detailNoticesUpdatedAt: null,
+  detailNoticesSnapshotFailed: false,
   detailLoadingNotices: false,
+
+  // Cached DOM signatures (prevents destroying clickable buttons every 1s)
+  _quickbarSig: '',
+  _bannerSig: '',
 
   // Modal Sheet ('timetable' | 'notices' | null)
   modalType: null,
@@ -261,6 +267,9 @@ function setLanguage(lang) {
   renderCurrentView();
   if (state.detailOpen) {
     renderDetail();
+    if (state.detailCompany === 'NLB') {
+      refreshDetailEtasNow();
+    }
     if (state.detailSelectedStopIdx != null) renderStopSheet();
     if (state.modalType) renderModalSheet();
   }
@@ -429,14 +438,14 @@ function renderHome() {
               <button class="icon-btn" type="button" data-move-down="${card.id}" ${idx === state.cards.length - 1 ? 'disabled' : ''} aria-label="Move down">↓</button>
               <button class="icon-btn eta-danger" type="button" data-remove="${card.id}" aria-label="Remove">✕</button>
             </div>`
-              : renderEtaColumnHtml({
+              : `<div data-eta-card-id="${card.id}">${renderEtaColumnHtml({
                   etas: etaRes?.etas || [],
                   note,
                   loaded: Boolean(etaRes),
                   failed: isFailed,
                   nowSec: state.nowSec,
                   lang: state.lang,
-                })
+                })}</div>`
           }
         </div>
       </div>
@@ -753,7 +762,7 @@ function buildNearbyGroupCardInner(group, expanded) {
           <div class="nearby-route-row" data-nearby-open="${escapeHtml(key)}|${idx}">
             <span class="route-badge sm ${badgeCls} ${longCls}">${escapeHtml(r.route)}</span>
             <span class="nearby-route-dest">${escapeHtml((tc ? '往 ' : 'To ') + routeDestLabel(r, state.lang))}</span>
-            ${renderEtaColumnHtml({
+            <div data-eta-nearby="${escapeHtml(key)}|${idx}">${renderEtaColumnHtml({
               etas: r.etas,
               note: '',
               loaded: true,
@@ -761,7 +770,7 @@ function buildNearbyGroupCardInner(group, expanded) {
               nowSec: state.nowSec,
               lang: state.lang,
               showBadges: false,
-            })}
+            })}</div>
           </div>
         `;
       });
@@ -1039,8 +1048,8 @@ function renderSettings() {
       <div class="settings-divider"></div>
       <div class="settings-note">${
         tc
-          ? '資料來源：香港政府資料一線通（九巴、城巴、嶼巴）、九巴官方路線通告、運輸署特別交通消息與交通通告、地政總署地圖、hkbus 時間表與路線軌跡。\n\n本程式免 API Key，永久免費，無廣告與追蹤。'
-          : 'Data sources: DATA.GOV.HK (KMB, Citybus, NLB), official KMB route announcements, Transport Department traffic news & notices, Lands Dept maps, and hkbus timetable/waypoint feeds.\n\nNo API key, ads, or tracking.'
+          ? '資料來源：香港政府資料一線通（九巴、城巴、嶼巴）、三巴官方路線通告（九巴即時／城巴與嶼巴自動同步）、運輸署特別交通消息與交通通告、地政總署地圖、hkbus 時間表與路線軌跡。\n\n本程式免 API Key，永久免費，無廣告與追蹤。'
+          : 'Data sources: DATA.GOV.HK (KMB, Citybus, NLB), official operator notices (KMB live; CTB & NLB auto-synced), Transport Department traffic news & notices, Lands Dept maps, and hkbus timetable/waypoint feeds.\n\nNo API key, ads, or tracking.'
       }</div>
     </div>
   `;
@@ -1083,7 +1092,11 @@ async function openRouteDetail({ company, route, serviceType, initialBound, high
   state.detailTimetable = null;
   state.detailNotices = [];
   state.detailAllTdNotices = [];
+  state.detailNoticesUpdatedAt = null;
+  state.detailNoticesSnapshotFailed = false;
   state.detailLoadingNotices = false;
+  state._quickbarSig = '';
+  state._bannerSig = '';
 
   const view = document.getElementById('view-detail');
   view.classList.remove('slide-out');
@@ -1166,6 +1179,8 @@ async function loadDetailTimetableAndNotices(forceNotices = false) {
     repo.loadRouteNotices(state.detailCompany, state.detailRoute, bound, forceNotices).catch(() => ({
       routeNotices: [],
       allTdNotices: [],
+      operatorNoticesUpdatedAt: null,
+      operatorFetchFailed: state.detailCompany !== 'KMB',
     })),
   ]);
 
@@ -1173,6 +1188,8 @@ async function loadDetailTimetableAndNotices(forceNotices = false) {
   state.detailTimetable = tt;
   state.detailNotices = noticeRes.routeNotices || [];
   state.detailAllTdNotices = noticeRes.allTdNotices || [];
+  state.detailNoticesUpdatedAt = noticeRes.operatorNoticesUpdatedAt || null;
+  state.detailNoticesSnapshotFailed = Boolean(noticeRes.operatorFetchFailed);
   state.detailLoadingNotices = false;
   renderDetailQuickbarAndBanner();
   if (state.modalType) renderModalSheet();
@@ -1366,17 +1383,18 @@ async function loadDetailRoadGeometry() {
   }
 }
 
-function getPinnedCardForCurrentRoute() {
+function getPinnedCardForCurrentRoute(bound = null) {
   return state.cards.find(
     (c) =>
       c.company === state.detailCompany &&
       c.route === state.detailRoute &&
-      (c.serviceType || '') === (state.detailServiceType || '')
+      (c.serviceType || '') === (state.detailServiceType || '') &&
+      (bound == null || c.bound === bound)
   );
 }
 
 function isStopPinnedInDir(item, bound) {
-  const p = getPinnedCardForCurrentRoute();
+  const p = getPinnedCardForCurrentRoute(bound);
   if (!p) return false;
   return item.stop.stopId === p.stopId && bound === p.bound && (p.stopSeq == null || item.seq === p.stopSeq);
 }
@@ -1387,30 +1405,37 @@ function renderDetailQuickbarAndBanner() {
   const qb = document.getElementById('detail-quickbar');
   const bn = document.getElementById('detail-notice-banner');
   if (state.detailLoading || state.detailError || !dir) {
-    qb.classList.add('hidden');
-    bn.classList.add('hidden');
+    if (state._quickbarSig !== 'HIDDEN') {
+      qb.classList.add('hidden');
+      state._quickbarSig = 'HIDDEN';
+    }
+    if (state._bannerSig !== 'HIDDEN') {
+      bn.classList.add('hidden');
+      state._bannerSig = 'HIDDEN';
+    }
     return;
   }
 
   const notices = getCombinedRouteNotices();
   const hasUrgent = notices.some((n) => n.isUrgent);
-  const extUrl = officialOperatorNoticeUrl(state.detailCompany, state.detailRoute, state.lang);
   const countText = notices.length > 0 ? ` (${notices.length})` : '';
-
-  qb.classList.remove('hidden');
-  qb.innerHTML = `
-    <button class="quick-action-btn" type="button" data-quick="timetable">
-      <span>🕒</span><span>${tc ? '時間表' : 'Timetable'}</span>
-    </button>
-    <button class="quick-action-btn ${notices.length > 0 ? (hasUrgent ? 'has-urgent' : 'has-notice') : ''}" type="button" data-quick="notices">
-      <span>📢</span><span>${tc ? `路線消息${countText}` : `Notices${countText}`}</span>
-    </button>
-  `;
-  qb.querySelector('[data-quick="timetable"]')?.addEventListener('click', () => openModalSheet('timetable'));
-  qb.querySelector('[data-quick="notices"]')?.addEventListener('click', () => openModalSheet('notices'));
+  const qbSig = `${state.lang}|${notices.length}|${hasUrgent}`;
+  if (state._quickbarSig !== qbSig) {
+    state._quickbarSig = qbSig;
+    qb.classList.remove('hidden');
+    qb.innerHTML = `
+      <button class="quick-action-btn" type="button" data-quick="timetable">
+        <span>🕒</span><span>${tc ? '時間表' : 'Timetable'}</span>
+      </button>
+      <button class="quick-action-btn ${notices.length > 0 ? (hasUrgent ? 'has-urgent' : 'has-notice') : ''}" type="button" data-quick="notices">
+        <span>📢</span><span>${tc ? `路線消息${countText}` : `Notices${countText}`}</span>
+      </button>
+    `;
+    qb.querySelector('[data-quick="timetable"]')?.addEventListener('click', () => openModalSheet('timetable'));
+    qb.querySelector('[data-quick="notices"]')?.addEventListener('click', () => openModalSheet('notices'));
+  }
 
   if (notices.length > 0) {
-    bn.classList.remove('hidden');
     const txt = tc
       ? hasUrgent
         ? `此路線有 ${notices.length} 則即時交通／改道通告，點擊查看`
@@ -1418,11 +1443,15 @@ function renderDetailQuickbarAndBanner() {
       : hasUrgent
       ? `${notices.length} live traffic / diversion notice(s). Tap to view.`
       : `${notices.length} official notice(s). Tap to view.`;
-    bn.innerHTML = `<button class="notice-banner ${hasUrgent ? 'urgent' : ''}" type="button"><span>📢 ${escapeHtml(txt)}</span></button>`;
-    bn.querySelector('button')?.addEventListener('click', () => openModalSheet('notices'));
-  } else if (extUrl) {
-    bn.classList.add('hidden');
-  } else {
+    const bnSig = `${state.lang}|${notices.length}|${hasUrgent}|${txt}`;
+    if (state._bannerSig !== bnSig) {
+      state._bannerSig = bnSig;
+      bn.classList.remove('hidden');
+      bn.innerHTML = `<button class="notice-banner ${hasUrgent ? 'urgent' : ''}" type="button"><span>📢 ${escapeHtml(txt)}</span></button>`;
+      bn.querySelector('button')?.addEventListener('click', () => openModalSheet('notices'));
+    }
+  } else if (state._bannerSig !== 'HIDDEN') {
+    state._bannerSig = 'HIDDEN';
     bn.classList.add('hidden');
   }
 }
@@ -1529,7 +1558,7 @@ function renderDetail() {
           ${alt ? `<div class="tl-alt">${escapeHtml(alt)}</div>` : ''}
           ${fareText ? `<div class="tl-fare">${escapeHtml(fareText)}</div>` : ''}
         </div>
-        <div class="tl-eta">
+        <div class="tl-eta" data-eta-stop-idx="${idx}">
           ${renderEtaColumnHtml({
             etas: item.etas,
             note: tc ? item.noteTc || item.noteEn : item.noteEn || item.noteTc,
@@ -1689,17 +1718,37 @@ function renderModalSheet() {
   const extUrl = officialOperatorNoticeUrl(state.detailCompany, state.detailRoute, state.lang);
   const opName = operatorDisplayName(state.detailCompany, state.detailRoute, state.lang);
 
+  const formatSyncTime = (iso) => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return formatHhMm(Math.floor(d.getTime() / 1000));
+  };
+
   const extBoxHtml =
     state.noticeTab === 'route' && extUrl
-      ? `
+      ? state.detailNoticesSnapshotFailed
+        ? `
       <div class="notice-ext-box">
         <span>${
           tc
-            ? `註：${opName}官網通告受瀏覽器跨網域（CORS）限制，未能直接內嵌，可一鍵開啟官方頁面查看最新改道及服務調整。`
-            : `Note: Official ${opName} notice pages restrict browser CORS. Tap below to open the live official page.`
+            ? `暫時未能載入${opName}官方通告快取（請檢查網絡連線），你可先直接開啟官方頁面查看。`
+            : `Unable to load cached official ${opName} notices right now. Open the official page directly below.`
         }</span>
         <a class="notice-link-btn" href="${escapeHtml(extUrl)}" target="_blank" rel="noopener">
           ↗ ${tc ? `開啟${opName}官方通告頁` : `Open Official ${opName} Notices`}
+        </a>
+      </div>
+    `
+        : `
+      <div class="notice-ext-box" style="flex-direction:row;align-items:center;justify-content:space-between;gap:8px;padding:7px 11px;">
+        <span style="font-size:11px;color:var(--text-secondary);">${
+          tc
+            ? `${opName}官方通告已自動同步${state.detailNoticesUpdatedAt ? `（${formatSyncTime(state.detailNoticesUpdatedAt)}）` : ''}`
+            : `Official ${opName} notices synced${state.detailNoticesUpdatedAt ? ` (${formatSyncTime(state.detailNoticesUpdatedAt)})` : ''}`
+        }</span>
+        <a class="notice-link-btn" style="margin-top:0;padding:4px 9px;font-size:11px;white-space:nowrap;" href="${escapeHtml(extUrl)}" target="_blank" rel="noopener">
+          ↗ ${tc ? '官網原文' : 'Official'}
         </a>
       </div>
     `
@@ -1709,11 +1758,15 @@ function renderModalSheet() {
   if (state.detailLoadingNotices && showing.length === 0) {
     listHtml = `<div class="center-state" style="padding:24px;"><div class="spinner"></div></div>`;
   } else if (showing.length === 0) {
-    listHtml = `<div class="center-state" style="padding:24px 12px;"><p>${
-      tc
+    const emptyMsg =
+      state.noticeTab === 'route' && state.detailNoticesSnapshotFailed && extUrl
+        ? tc
+          ? `未能取得${opName}官方通告清單，請點擊上方「開啟${opName}官方通告頁」查看最新消息。`
+          : `Could not load ${opName} official notices. Tap above to open the official page.`
+        : tc
         ? '此路線目前沒有改道、改站或特別交通通告。\n你可切換到「全港巴士通告」查看地區道路消息。'
-        : 'No diversions, stop changes, or special traffic notices for this route.'
-    }</p></div>`;
+        : 'No diversions, stop changes, or special traffic notices for this route.';
+    listHtml = `<div class="center-state" style="padding:24px 12px;"><p>${escapeHtml(emptyMsg)}</p></div>`;
   } else {
     listHtml = showing
       .map((n) => {
@@ -2092,16 +2145,67 @@ async function boot() {
   state.lastResumeRefreshMs = Date.now();
   refreshHomeNow();
 
-  setInterval(() => {
-    state.nowSec = Math.floor(Date.now() / 1000);
+  const updateVisibleEtaCountdowns = () => {
+    const tc = state.lang === 'TC';
     if (state.detailOpen) {
-      if (!state.detailMapMode && !state.detailLoading) renderDetail();
+      const dir = state.detailDirections[state.detailDirIdx];
+      if (!state.detailMapMode && !state.detailLoading && dir) {
+        document.querySelectorAll('[data-eta-stop-idx]').forEach((el) => {
+          const idx = Number(el.getAttribute('data-eta-stop-idx'));
+          const item = dir.stops[idx];
+          if (!item) return;
+          el.innerHTML = renderEtaColumnHtml({
+            etas: item.etas,
+            note: tc ? item.noteTc || item.noteEn : item.noteEn || item.noteTc,
+            loaded: item.loaded,
+            failed: false,
+            nowSec: state.nowSec,
+            lang: state.lang,
+          });
+        });
+      }
       if (state.detailSelectedStopIdx != null) renderStopSheet();
     } else if (state.tab === 'home') {
-      renderHome();
+      renderHomeHeaderSub();
+      if (!state.homeEditing) {
+        document.querySelectorAll('[data-eta-card-id]').forEach((el) => {
+          const id = Number(el.getAttribute('data-eta-card-id'));
+          const card = state.cards.find((c) => c.id === id);
+          if (!card) return;
+          const etaRes = state.homeEtas.get(card.id) || null;
+          const isFailed = !etaRes && state.homeFailedIds.has(card.id);
+          const note = etaRes ? (tc ? etaRes.noteTc : etaRes.noteEn) : '';
+          el.innerHTML = renderEtaColumnHtml({
+            etas: etaRes?.etas || [],
+            note,
+            loaded: Boolean(etaRes),
+            failed: isFailed,
+            nowSec: state.nowSec,
+            lang: state.lang,
+          });
+        });
+      }
     } else if (state.tab === 'nearby' && state.nearbyExpandedKey) {
-      renderNearby();
+      document.querySelectorAll('[data-eta-nearby]').forEach((el) => {
+        const [k, idxStr] = el.getAttribute('data-eta-nearby').split('|');
+        const r = state.nearbyGroupEtas.get(k)?.[Number(idxStr)];
+        if (!r) return;
+        el.innerHTML = renderEtaColumnHtml({
+          etas: r.etas,
+          note: '',
+          loaded: true,
+          failed: false,
+          nowSec: state.nowSec,
+          lang: state.lang,
+          showBadges: false,
+        });
+      });
     }
+  };
+
+  setInterval(() => {
+    state.nowSec = Math.floor(Date.now() / 1000);
+    updateVisibleEtaCountdowns();
   }, 1000);
 
   setInterval(() => {

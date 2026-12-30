@@ -1,5 +1,5 @@
-// HK Bus Live iOS PWA v1.4.3 — Service Worker (network-first shell for instant updates; offline fallback)
-const CACHE_NAME = 'hkbus-live-ios-v1.4.3';
+// HK Bus Live iOS PWA v1.4.4 — Service Worker (network-first shell for instant updates; offline fallback)
+const CACHE_NAME = 'hkbus-live-ios-v1.4.4';
 const SHELL_ASSETS = [
   './',
   './index.html',

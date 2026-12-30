@@ -2,6 +2,7 @@
 
 import {
   decodeEncodedPolyline,
+  filterNoticesForRoute,
   formatHhMmCompact,
   formatServiceDayLabel,
   htmlToPlainText,
@@ -719,6 +720,65 @@ export function officialOperatorNoticeUrl(company, route, lang) {
     return lang === 'TC' ? 'https://www.nlb.com.hk/tc/news' : 'https://www.nlb.com.hk/en/news';
   }
   return null;
+}
+
+/**
+ * Extracts official Citybus or NLB notices from the GitHub Actions synced snapshot JSON.
+ */
+export function parseOperatorNoticesSnapshot(snapshot, company, route) {
+  if (!snapshot || typeof snapshot !== 'object') return [];
+  const r = String(route ?? '').trim();
+  if (!r) return [];
+
+  if (company === 'CTB') {
+    const ids = snapshot.ctbByRoute?.[r];
+    if (!Array.isArray(ids) || ids.length === 0) return [];
+    const dict = snapshot.notices || {};
+    return ids
+      .map((id, idx) => {
+        const entry = dict[id];
+        if (!entry) return null;
+        const date = String(entry.date ?? '').trim();
+        return {
+          id: `ctb_${r}_${idx}_${id}`,
+          source: 'OPERATOR_OFFICIAL',
+          titleTc: String(entry.titleTc || entry.titleEn || '').trim(),
+          titleEn: String(entry.titleEn || entry.titleTc || '').trim(),
+          contentTc: date
+            ? `城巴官方乘客通告（${date}）。點擊下方按鈕查看完整 PDF。`
+            : '城巴官方乘客通告。點擊下方按鈕查看完整 PDF。',
+          contentEn: date
+            ? `Official Citybus passenger notice (${date}). Tap below to view full PDF.`
+            : 'Official Citybus passenger notice. Tap below to view full PDF.',
+          dateText: date,
+          isUrgent: Boolean(entry.urgent),
+          detailUrl: String(entry.url ?? '').trim(),
+        };
+      })
+      .filter(Boolean);
+  }
+
+  if (company === 'NLB') {
+    const list = Array.isArray(snapshot.nlbNotices) ? snapshot.nlbNotices : [];
+    const formatted = list.map((n) => ({
+      id: String(n.id ?? ''),
+      source: 'OPERATOR_OFFICIAL',
+      titleTc: String(n.titleTc || n.titleEn || '').trim(),
+      titleEn: String(n.titleEn || n.titleTc || '').trim(),
+      contentTc: String(n.contentTc || n.titleTc || '').trim(),
+      contentEn: String(n.contentEn || n.titleEn || '').trim(),
+      dateText: String(n.dateText ?? '').trim(),
+      isUrgent: false,
+      detailUrl: String(n.detailUrl ?? '').trim(),
+    }));
+    return filterNoticesForRoute(formatted, 'NLB', r);
+  }
+
+  return [];
+}
+
+export async function fetchOperatorNoticesSnapshot() {
+  return await fetchJson('./data/operator-notices.json', 12000);
 }
 
 // ---- Network Endpoints ----

@@ -1,0 +1,9 @@
+{
+  "versionCode": 11,
+  "versionName": "1.4.4",
+  "apkUrl": "https://github.com/momo-on99/hkbus-live/releases/download/v1.4.4/HKBusLive-v1.4.4.apk",
+  "releasePageUrl": "https://github.com/momo-on99/hkbus-live/releases/latest",
+  "notesTc": "支援同路線雙向獨立收藏、切換語言即時更新嶼巴分支名稱、修正官方通告排序，並於設定頁新增檢查更新與下載最新 APK 按鈕。",
+  "notesEn": "Per-direction independent pinning, immediate NLB remark refresh on language switch, official-first notice sorting, and in-Settings APK update check/download.",
+  "publishedAt": "2026-12-30"
+}
